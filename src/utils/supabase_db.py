@@ -835,8 +835,44 @@ def _create_job_current_table(conn, schema: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+_SCHEMA_LOCK_TIMEOUT = "5s"
+_CORE_TABLES = ("scrape_runs", "email_scrapes", "job_content", "job_event_log")
+
+
 def ensure_tables(conn) -> None:
-    """Create tables if they do not exist. Safe to call on every run."""
+    """Create/migrate tables if needed. Safe to call on every run.
+
+    ALTER TABLE ... IF NOT EXISTS still takes an ACCESS EXCLUSIVE lock, so a
+    long-running transaction elsewhere used to block this for the full
+    statement_timeout (2 min) and kill the whole cron run. Now the DDL gives up
+    after a short lock wait; if the schema already exists (normal in prod) the
+    run continues and the migration is retried on the next tick.
+    """
+    with conn.cursor() as cur:
+        cur.execute(f"SET lock_timeout = '{_SCHEMA_LOCK_TIMEOUT}';")
+    try:
+        _ensure_tables_impl(conn)
+    except (psycopg2.errors.LockNotAvailable, psycopg2.errors.QueryCanceled) as e:
+        conn.rollback()
+        with conn.cursor() as cur:
+            missing = []
+            for t in _CORE_TABLES:
+                cur.execute("SELECT to_regclass(%s);", (f"public.{t}",))
+                if cur.fetchone()[0] is None:
+                    missing.append(t)
+        if missing:
+            raise
+        print(f"warn: schema migration skipped (table busy, will retry next run): {e}".strip())
+    finally:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("RESET lock_timeout;")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
+
+def _ensure_tables_impl(conn) -> None:
     with conn.cursor() as cur:
         cur.execute("""
             CREATE TABLE IF NOT EXISTS scrape_runs (
