@@ -103,3 +103,30 @@ def test_callback_error_never_breaks_the_scrape(monkeypatch):
     assert [t for t in trace if t[0] == "save"] == [
         ("save", "20000"), ("save", "20001"), ("save", "20002"),
     ]
+
+
+def test_login_timeout_does_not_crash_the_whole_run(monkeypatch):
+    """2026-12-02 production incident: _navigate_and_login_if_needed's one-time login
+    navigation hit playwright.TimeoutError ('Page.goto: Timeout 30000ms exceeded', Kimedics
+    SPA never reaching networkidle). That exception was uncaught and propagated out of
+    scrape_job_pages, crashing the whole Modal run -- every row in the batch was lost, not
+    just the one page being loaded at the time. A transient navigation timeout on the
+    once-per-run login step must degrade to 'no pages scraped this run' (picked up by the
+    auto-retry tail next run), never an uncaught crash."""
+    trace = []
+    _wire(monkeypatch, trace)
+
+    def flaky_login(*a, **k):
+        raise playwright.sync_api.TimeoutError(
+            'Page.goto: Timeout 30000ms exceeded.\nCall log:\n'
+            '  - navigating to "https://portal.kimedics.com/app/workspace/job-posts/20890", '
+            'waiting until "networkidle"'
+        )
+
+    monkeypatch.setattr(pjs, "_navigate_and_login_if_needed", flaky_login)
+
+    results = pjs.scrape_job_pages(_rows(3), "e@x.com", "pw")
+
+    assert results == []   # nothing scraped this run -- NOT an uncaught exception
+    assert trace == []     # no page was visited; login never got through
+

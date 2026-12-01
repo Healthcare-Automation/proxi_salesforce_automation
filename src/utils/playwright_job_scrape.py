@@ -656,7 +656,18 @@ def scrape_job_pages(
         first_row = rows_with_email_scrape_id[0][0]
         first_url = (first_row.get("view_job_link") or "").strip()
         login_url = canonical_kimedics_url(first_row.get("job_post_id", "")) or first_url
-        _navigate_and_login_if_needed(page, login_url, kimedics_email, kimedics_password)
+        try:
+            _navigate_and_login_if_needed(page, login_url, kimedics_email, kimedics_password)
+        except Exception as login_e:
+            # 2026-12-02 production incident: a transient Page.goto timeout here (Kimedics'
+            # SPA never reaching "networkidle") was uncaught and crashed the whole Modal run,
+            # losing every row in the batch -- not just the page being loaded. This is the
+            # ONE-TIME login step, before any page has been scraped, so there is nothing to
+            # salvage: close the browser and return no results. The caller's auto-retry tail
+            # picks these rows up again next run.
+            print(f"  [login-error] {login_e}", file=sys.stderr)
+            browser.close()
+            return results
 
         # Phase 2 — visit each URL.
         # Track consecutive auth failures to fast-fail the rest of the batch
