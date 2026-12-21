@@ -32,6 +32,10 @@ from typing import Optional
 
 import modal
 
+# Personal Gmail (anddy0622@) for the Kimedics inbox + alert sender, attached LAST
+# to every function so it overrides the legacy andy@uzu.studio GMAIL_* values.
+_GMAIL_SECRET = modal.Secret.from_name("gmail-personal")
+
 # Band-aid for parser regex paths that recurse on unusual Kimedics body_text
 # (e.g. login-wall HTML interleaved with the real page). Pairs with the
 # try/except around _reconcile_practice_value_against_sf and the traceback
@@ -134,8 +138,9 @@ def _record_heartbeats(*, cron: bool, fetch: bool) -> None:
     schedule=modal.Period(minutes=10),
     secrets=[
         modal.Secret.from_name("salesforce-automation"),
-        # Separate secret so the existing one is never recreated/clobbered.
-        modal.Secret.from_name("gmail-oauth"),
+        # Personal Gmail via IMAP. The legacy gmail-oauth secret (andy@uzu.studio
+        # Gmail API token) is detached but left in Modal for rollback.
+        _GMAIL_SECRET,
     ],
     timeout=_MODAL_TIMEOUT_S,
 )
@@ -797,7 +802,7 @@ def _auto_retry_orphaned_scrapes(
 @app.function(
     image=_light_image,
     schedule=modal.Cron("0 4 * * *"),
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=120,
 )
 def daily_summary_job():
@@ -831,7 +836,7 @@ def daily_summary_job():
 @app.function(
     image=_light_image,
     schedule=modal.Period(minutes=30),
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=120,
 )
 def pipeline_watchdog_job():
@@ -848,7 +853,7 @@ def pipeline_watchdog_job():
 
 @app.function(
     image=_light_image,
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=120,
 )
 def run_watchdog_once():
@@ -865,7 +870,7 @@ def run_watchdog_once():
 
 @app.function(
     image=_light_image,
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=180,
 )
 def weekly_summary_job():
@@ -889,7 +894,7 @@ def weekly_summary_job():
 
 @app.function(
     image=_light_image,
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=180,
 )
 def monthly_summary_job():
@@ -911,7 +916,7 @@ def monthly_summary_job():
 @app.function(
     image=_light_image,
     schedule=modal.Cron("0 13 * * *"),  # daily 13:00 UTC ≈ 9 AM ET
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=400,
 )
 def pulse_dispatcher_job():
@@ -944,7 +949,7 @@ def pulse_dispatcher_job():
 
 @app.function(
     image=_rescrape_image,
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=600,
 )
 @modal.fastapi_endpoint(method="POST")
@@ -1176,7 +1181,7 @@ def manual_rescrape_endpoint(payload: dict):
 
 @app.function(
     image=_endpoint_image,
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=300,
 )
 @modal.fastapi_endpoint(method="POST")
@@ -2368,7 +2373,7 @@ def run_daily_summary_once():
 
 @app.function(
     image=_light_image,
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=180,
 )
 def daily_summary_for_date(date_iso: str):
@@ -2418,7 +2423,7 @@ def run_daily_summary_for_date(date: str):
 
 @app.function(
     image=_light_image,
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=60,
 )
 def preview_insight_compress(value: str) -> dict:
@@ -2458,7 +2463,7 @@ def run_monthly_summary_once():
 
 @app.function(
     image=_light_image,
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=180,
 )
 def impact_report_job(recipients_csv: str = "") -> bool:
@@ -2481,7 +2486,7 @@ def impact_report_job(recipients_csv: str = "") -> bool:
     image=_endpoint_image,
     # from_dotenv first, named secret second so prod creds win for shared keys; the endpoint
     # token (IMPACT_ENDPOINT_TOKEN) lives only in .env and survives.
-    secrets=[modal.Secret.from_dotenv(), modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_dotenv(), modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=300,
 )
 @modal.fastapi_endpoint(method="POST")
@@ -2510,7 +2515,7 @@ def impact_report_endpoint(payload: dict):
 
 @app.function(
     image=_endpoint_image,
-    secrets=[modal.Secret.from_dotenv(), modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_dotenv(), modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=300,
 )
 @modal.fastapi_endpoint(method="POST")
@@ -2577,7 +2582,7 @@ def run_impact_report_once(to: str = "seanhyang1@gmail.com"):
 
 @app.function(
     image=_light_image,
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=60,
 )
 def dates_alert_sample_job():
@@ -2613,7 +2618,7 @@ def run_dates_alert_sample():
 
 @app.function(
     image=_light_image,
-    secrets=[modal.Secret.from_name("salesforce-automation")],
+    secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
     timeout=60,
 )
 def dates_missing_sample_job(to: str = "seanhyang1@gmail.com"):

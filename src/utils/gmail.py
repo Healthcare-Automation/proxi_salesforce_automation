@@ -410,7 +410,10 @@ def scrape_emails_from_sender(
     mail = _login_with_retry(imap_server, email_account, email_password)
     email_list = []
     try:
-        mail.select("INBOX")
+        # GMAIL_MAILBOX lets the personal inbox read "[Gmail]/All Mail": its filter
+        # labels Kimedics mail and skips the inbox. FROM+SINCE still bound the search.
+        mailbox = os.environ.get("GMAIL_MAILBOX", "INBOX").strip() or "INBOX"
+        mail.select(f'"{mailbox}"' if " " in mailbox else mailbox)
 
         status, messages = mail.search(None, build_sender_search_criteria(from_email, cutoff_date))
 
