@@ -30,5 +30,5 @@ Runs on Modal every 10 min, fully autonomous — no human-in-the-loop step.
 - `PROXI_SF_UPDATE_JOBS=false` kills all SF writes (POST/PATCH); unset defaults to TRUE — writes are live.
 - New Job__c/Account owner is set (Cara Griffin) on CREATE only — never re-assert OwnerId on update, it would yank recruiter reassignments every 10 min.
 - Worksite auto-create is gated by `PROXI_SF_CREATE_WORKSITES=true`.
-- Secrets live in Modal (`salesforce-automation`, `gmail-oauth`), not .env; deleting the three gmail-oauth keys reverts Gmail fetch to IMAP with no redeploy.
+- Secrets live in Modal (`salesforce-automation`, `gmail-personal`), not .env. `gmail-personal` (attached last to every fn, overrides legacy andy@uzu.studio GMAIL_*) = anddy0622@gmail.com IMAP + alert sender; `GMAIL_MAILBOX=[Gmail]/All Mail` because that inbox's filter labels Kimedics mail "Kimedics" and skips INBOX. Legacy `gmail-oauth` (uzu Gmail API token) is detached, kept only for rollback.
 - Tests monkeypatch OPENAI_API_KEY away (autouse) — AI paths use regex fallbacks unless a test opts in.
