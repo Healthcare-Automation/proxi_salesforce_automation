@@ -559,6 +559,11 @@ def _resync_unsynced_mapped_jobs(get_conn) -> None:
             print(f"[resync-sweep] field sync raised (per-job errors logged inside): {e}")
 
 
+def _iso_or_none(v):
+    """datetime -> ISO-8601 string (Gmail record format); strings/None pass through."""
+    return v.isoformat() if hasattr(v, "isoformat") else v
+
+
 def _auto_retry_orphaned_scrapes(
     *, kimedics_email: str, kimedics_password: str, deadline_ts: Optional[float] = None
 ) -> None:
@@ -711,7 +716,9 @@ def _auto_retry_orphaned_scrapes(
             "view_job_link": f"https://portal.kimedics.com/app/workspace/job-posts/{c['job_id']}",
             "subject": c["subject"],
             "action_or_change": c["action_or_change"],
-            "date": c["email_date"] or c["email_created_at"],
+            # DB returns datetimes; the cron path passes Gmail's ISO string, so
+            # normalize to match what every downstream consumer expects.
+            "date": _iso_or_none(c["email_date"] or c["email_created_at"]),
         }
         with_links.append((synthetic_row, c["email_scrape_id"]))
 
@@ -742,7 +749,8 @@ def _auto_retry_orphaned_scrapes(
         except Exception as e:
             try: conn.rollback()
             except Exception: pass
-            print(f"Auto-retry: pipeline write failed: {e}")
+            import traceback
+            print(f"Auto-retry: pipeline write failed: {e}\n{traceback.format_exc()}")
             return
 
     # Audit: emit one auto_retry_completed event per scraped job. Same payload
