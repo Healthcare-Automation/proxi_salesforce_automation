@@ -192,6 +192,12 @@ def scrape_gmail_job():
               "(next tick catches up; watchdog alerts if the lockout persists)")
         _record_heartbeats(cron=True, fetch=False)
         return 0
+    # Kimedics "Test" sends (forward-setup checks) carry no real job (job_post_id
+    # "002", empty scrape) and flagged the daily digest as NEEDS ATTENTION.
+    _tests = [e for e in raw_emails if (e.get("subject") or "").strip().lower() == "test"]
+    if _tests:
+        print(f"Skipping {len(_tests)} Kimedics test email(s)")
+        raw_emails = [e for e in raw_emails if e not in _tests]
     parsed = [parse_kimedics_job_email(e) for e in raw_emails]
 
     conn = None

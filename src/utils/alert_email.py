@@ -30,14 +30,15 @@ from typing import Any, Sequence, Optional
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
+# Internal alerts + daily digest: Andy only (Sean removed 2026-12-21 at Andy's request).
 ALERT_RECIPIENTS = [
-    "seanhyang1@gmail.com",
     "anddy0622@gmail.com",
 ]
 # Client-facing recurring pulses (weekly + monthly) also go to the proxidocs
 # stakeholders. The daily digest and all failure/date-review alerts stay on
 # ALERT_RECIPIENTS only.
 PULSE_RECIPIENTS = ALERT_RECIPIENTS + [
+    "seanhyang1@gmail.com",
     "Peter.Wood@proxidocs.com",
     "cara.griffin@proxidocs.com",
 ]
@@ -2643,7 +2644,7 @@ def send_authentication_failure_alert(
 
 # ── Manual check-in report (hub Admin → Check-In button) ─────────────────────────────
 
-CHECKIN_RECIPIENTS = ["seanhyang1@gmail.com", "anddy0622@gmail.com"]
+CHECKIN_RECIPIENTS = ["anddy0622@gmail.com"]
 
 
 def _checkin_check_rows(checks: list[dict]) -> str:
