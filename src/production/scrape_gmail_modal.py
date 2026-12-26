@@ -179,6 +179,13 @@ def scrape_gmail_job():
             hours=EMAIL_HOURS,
             max_results=500,
         )
+    except (imaplib.IMAP4.abort, OSError) as e:
+        # Gmail dropped the socket on every login retry ("socket error: EOF").
+        # Transient like the cap below: skip quietly, next tick re-reads the 24h
+        # window, watchdog pages on fetch staleness if it persists.
+        print(f"Gmail IMAP connection dropped even after retries ({e}) — skipping this tick")
+        _record_heartbeats(cron=True, fetch=False)
+        return 0
     except imaplib.IMAP4.error as e:
         if "too many simultaneous connections" not in str(e).lower():
             raise

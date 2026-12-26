@@ -98,3 +98,46 @@ def test_scrape_logs_out_on_empty_result(fake_imap):
     result = scrape_emails_from_sender("a@b.com", "pw", "sender@x.com", imap_server="imap.test")
     assert result == []
     assert fake_imap.instances[-1].logout_called
+
+
+def test_login_retries_through_socket_eof(fake_imap):
+    """Dec 26 regression: Gmail dropped the socket mid-LOGIN (IMAP4.abort
+    'socket error: EOF') and the tick failed instead of retrying."""
+    calls = {"n": 0}
+
+    def drop_once(self, user, password):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise imaplib.IMAP4.abort("command: LOGIN => socket error: EOF")
+
+    fake_imap.login = drop_once
+    mail = _login_with_retry("imap.test", "a@b.com", "pw")
+    assert isinstance(mail, _FakeIMAP)
+    assert len(fake_imap.instances) == 2
+    assert fake_imap.instances[0].shutdown_called
+
+
+def test_login_retries_when_connect_drops(fake_imap, monkeypatch):
+    attempts = {"n": 0}
+    real = gmail.imaplib.IMAP4_SSL
+
+    def flaky_connect(host):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise ConnectionResetError("reset during handshake")
+        return real(host)
+
+    monkeypatch.setattr(gmail.imaplib, "IMAP4_SSL", flaky_connect)
+    mail = _login_with_retry("imap.test", "a@b.com", "pw")
+    assert isinstance(mail, _FakeIMAP)
+    assert attempts["n"] == 2
+
+
+def test_persistent_socket_eof_raises_abort_after_max_attempts(fake_imap):
+    def always_drop(self, user, password):
+        raise imaplib.IMAP4.abort("socket error: EOF")
+
+    fake_imap.login = always_drop
+    with pytest.raises(imaplib.IMAP4.abort):
+        _login_with_retry("imap.test", "a@b.com", "pw")
+    assert len(fake_imap.instances) == 3

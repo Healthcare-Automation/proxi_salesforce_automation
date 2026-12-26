@@ -224,6 +224,14 @@ def build_sender_search_criteria(from_email: str, cutoff_date: Optional[datetime
 _TRANSIENT_LOGIN_MARKER = "too many simultaneous connections"
 _LOGIN_ATTEMPTS = 3
 _LOGIN_BACKOFF_S = 30.0
+# Gmail occasionally drops the TLS socket mid-LOGIN ("socket error: EOF",
+# imaplib.IMAP4.abort; seen 2026-12-26). It's a connection blip, not a cap, so a
+# short backoff on a fresh connection is enough.
+_DROP_BACKOFF_S = 5.0
+
+
+def _is_connection_drop(e: BaseException) -> bool:
+    return isinstance(e, (imaplib.IMAP4.abort, OSError))
 
 
 def _login_with_retry(
@@ -234,20 +242,32 @@ def _login_with_retry(
     backoff_s: float = _LOGIN_BACKOFF_S,
 ) -> imaplib.IMAP4_SSL:
     for attempt in range(attempts):
-        mail = imaplib.IMAP4_SSL(imap_server)
+        try:
+            mail = imaplib.IMAP4_SSL(imap_server)
+        except OSError:
+            # Connect/TLS handshake dropped: nothing to close, just retry.
+            if attempt == attempts - 1:
+                raise
+            time.sleep(_DROP_BACKOFF_S)
+            continue
         try:
             mail.login(email_account, email_password)
             return mail
-        except imaplib.IMAP4.error as e:
+        except (imaplib.IMAP4.error, OSError) as e:
             # Close the rejected connection's socket — a dangling pre-auth
             # session still counts against the very cap we're waiting out.
             try:
                 mail.shutdown()
             except Exception:
                 pass
-            if _TRANSIENT_LOGIN_MARKER not in str(e).lower() or attempt == attempts - 1:
+            if attempt == attempts - 1:
                 raise
-            time.sleep(backoff_s)
+            if _is_connection_drop(e):
+                time.sleep(_DROP_BACKOFF_S)
+            elif _TRANSIENT_LOGIN_MARKER in str(e).lower():
+                time.sleep(backoff_s)
+            else:
+                raise
     raise RuntimeError("unreachable")  # loop always returns or raises
 
 
