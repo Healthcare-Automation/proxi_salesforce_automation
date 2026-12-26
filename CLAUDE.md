@@ -12,7 +12,6 @@ Runs on Modal every 10 min, fully autonomous — no human-in-the-loop step.
 - Test: `pytest tests/ -v` (conftest puts `src/` on path; run from repo root)
 - Deploy: `modal deploy src/production/scrape_gmail_modal.py` — the ONLY deploy entrypoint; registers all scheduled fns on app `salesforce-automation`
 - Manual run: `modal run src/production/scrape_gmail_modal.py::run_once` (scrape) or `::run_daily_summary_once`
-- After every deploy: log it on the Notion Tickets board per the `hub-progress-tracker` skill (automation-hub/.claude/skills; engagement `hub`). The Updates tab and `proxi-automation-changelog` were retired.
 
 ## Architecture
 - `src/production/scrape_gmail_modal.py` — Modal app: 10-min scrape, daily 13:00 UTC summary, 30-min watchdog, FastAPI endpoints
