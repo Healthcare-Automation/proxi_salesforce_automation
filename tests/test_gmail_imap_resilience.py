@@ -20,8 +20,9 @@ class _FakeIMAP:
     instances: list = []
     login_failures_remaining = 0
 
-    def __init__(self, host):
+    def __init__(self, host, timeout=None):
         self.host = host
+        self.timeout = timeout
         self.shutdown_called = False
         self.logout_called = False
         _FakeIMAP.instances.append(self)
@@ -121,11 +122,11 @@ def test_login_retries_when_connect_drops(fake_imap, monkeypatch):
     attempts = {"n": 0}
     real = gmail.imaplib.IMAP4_SSL
 
-    def flaky_connect(host):
+    def flaky_connect(host, **kwargs):
         attempts["n"] += 1
         if attempts["n"] == 1:
             raise ConnectionResetError("reset during handshake")
-        return real(host)
+        return real(host, **kwargs)
 
     monkeypatch.setattr(gmail.imaplib, "IMAP4_SSL", flaky_connect)
     mail = _login_with_retry("imap.test", "a@b.com", "pw")
@@ -141,3 +142,69 @@ def test_persistent_socket_eof_raises_abort_after_max_attempts(fake_imap):
     with pytest.raises(imaplib.IMAP4.abort):
         _login_with_retry("imap.test", "a@b.com", "pw")
     assert len(fake_imap.instances) == 3
+
+
+def test_connect_retries_when_greeting_hits_eof(fake_imap, monkeypatch):
+    """imaplib raises abort (not OSError) if the socket dies before the greeting."""
+    attempts = {"n": 0}
+    real = gmail.imaplib.IMAP4_SSL
+
+    def eof_connect(host, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise imaplib.IMAP4.abort("socket error: EOF")
+        return real(host, **kwargs)
+
+    monkeypatch.setattr(gmail.imaplib, "IMAP4_SSL", eof_connect)
+    assert isinstance(_login_with_retry("imap.test", "a@b.com", "pw"), _FakeIMAP)
+    assert attempts["n"] == 2
+
+
+def test_connection_has_a_timeout(fake_imap):
+    """Without one, a hung socket runs into Modal's 600s kill."""
+    assert _login_with_retry("imap.test", "a@b.com", "pw").timeout
+
+
+def test_login_retries_gmail_temporary_system_error(fake_imap):
+    calls = {"n": 0}
+
+    def flaky(self, user, password):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise imaplib.IMAP4.error(b"[UNAVAILABLE] Temporary System Error (Failure)")
+
+    fake_imap.login = flaky
+    _login_with_retry("imap.test", "a@b.com", "pw")
+    assert calls["n"] == 2
+
+
+def test_drop_after_login_retries_on_a_fresh_session(fake_imap):
+    calls = {"n": 0}
+
+    def drop_once(self, charset, criteria):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise imaplib.IMAP4.abort("command: SEARCH => socket error: EOF")
+        return "OK", [b""]
+
+    fake_imap.search = drop_once
+    assert scrape_emails_from_sender("a@b.com", "pw", "s@x.com", imap_server="imap.test") == []
+    assert len(fake_imap.instances) == 2
+    assert fake_imap.instances[0].logout_called
+
+
+def test_failed_select_surfaces_the_server_reason(fake_imap, monkeypatch):
+    monkeypatch.setattr(_FakeIMAP, "select", lambda self, m: ("NO", [b"[NONEXISTENT] Unknown Mailbox"]))
+    with pytest.raises(imaplib.IMAP4.error, match="Unknown Mailbox"):
+        scrape_emails_from_sender("a@b.com", "pw", "s@x.com", imap_server="imap.test")
+    assert len(fake_imap.instances) == 1
+
+
+def test_transient_classification_keeps_real_failures_loud():
+    t = gmail.is_transient_imap_error
+    assert t(imaplib.IMAP4.abort("socket error: EOF"))
+    assert t(TimeoutError("timed out"))
+    assert t(_CAP_ERROR)
+    assert t(imaplib.IMAP4.error(b"[UNAVAILABLE] Temporary System Error (Failure)"))
+    assert not t(imaplib.IMAP4.error(b"[AUTHENTICATIONFAILED] Invalid credentials (Failure)"))
+    assert not t(ValueError("bug"))

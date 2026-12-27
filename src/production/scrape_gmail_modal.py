@@ -147,7 +147,7 @@ def _record_heartbeats(*, cron: bool, fetch: bool) -> None:
 def scrape_gmail_job():
     t0 = time.monotonic()
     sys.path.insert(0, "/root")
-    from utils.gmail import parse_kimedics_job_email, scrape_emails_from_sender
+    from utils.gmail import is_transient_imap_error, parse_kimedics_job_email, scrape_emails_from_sender
     from utils.playwright_job_scrape import scrape_job_pages
     from utils.supabase_db import (
         ensure_tables,
@@ -179,24 +179,13 @@ def scrape_gmail_job():
             hours=EMAIL_HOURS,
             max_results=500,
         )
-    except (imaplib.IMAP4.abort, OSError) as e:
-        # Gmail dropped the socket on every login retry ("socket error: EOF").
-        # Transient like the cap below: skip quietly, next tick re-reads the 24h
-        # window, watchdog pages on fetch staleness if it persists.
-        print(f"Gmail IMAP connection dropped even after retries ({e}) — skipping this tick")
-        _record_heartbeats(cron=True, fetch=False)
-        return 0
-    except imaplib.IMAP4.error as e:
-        if "too many simultaneous connections" not in str(e).lower():
+    except (imaplib.IMAP4.error, OSError) as e:
+        if not is_transient_imap_error(e):
             raise
-        # Known daily flood (~08:46 UTC): an external client holds all 15 of the
-        # shared inbox's IMAP slots for ~20-40 min, outlasting the login retries.
-        # Skip quietly — the next tick re-reads a 24h window so nothing is lost,
-        # and the watchdog pages a human via the fetch-staleness signal if the
-        # lockout ever persists. Failing loudly here just produced Modal failure
-        # emails for a condition that self-heals.
-        print("Inbox at its connection cap even after retries — skipping this tick "
-              "(next tick catches up; watchdog alerts if the lockout persists)")
+        # Gmail dropped the connection, hiccuped, or was at its 15-connection cap
+        # through every retry. Skip quietly: the next tick re-reads a 24h window so
+        # nothing is lost, and the watchdog pages on fetch staleness if it persists.
+        print(f"Gmail IMAP unavailable even after retries ({e}) — skipping this tick")
         _record_heartbeats(cron=True, fetch=False)
         return 0
     # Kimedics "Test" sends (forward-setup checks) carry no real job (job_post_id

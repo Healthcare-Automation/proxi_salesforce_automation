@@ -228,10 +228,27 @@ _LOGIN_BACKOFF_S = 30.0
 # imaplib.IMAP4.abort; seen 2026-12-26). It's a connection blip, not a cap, so a
 # short backoff on a fresh connection is enough.
 _DROP_BACKOFF_S = 5.0
+# Without a socket timeout a hung connection runs into Modal's 600s kill.
+_IMAP_TIMEOUT_S = 45.0
+_FETCH_ATTEMPTS = 2
+# Gmail-side hiccups reported as a plain NO (IMAP4.error, not abort).
+_SERVER_HICCUP_MARKERS = ("[unavailable]", "temporary system error", "system error (failure)")
 
 
 def _is_connection_drop(e: BaseException) -> bool:
-    return isinstance(e, (imaplib.IMAP4.abort, OSError))
+    if isinstance(e, (imaplib.IMAP4.abort, OSError)):
+        return True
+    return isinstance(e, imaplib.IMAP4.error) and any(
+        m in str(e).lower() for m in _SERVER_HICCUP_MARKERS
+    )
+
+
+def is_transient_imap_error(e: BaseException) -> bool:
+    """True if the next cron tick will likely succeed. Bad credentials, a missing
+    mailbox and code bugs are not transient and must fail loudly."""
+    return _is_connection_drop(e) or (
+        isinstance(e, imaplib.IMAP4.error) and _TRANSIENT_LOGIN_MARKER in str(e).lower()
+    )
 
 
 def _login_with_retry(
@@ -243,8 +260,8 @@ def _login_with_retry(
 ) -> imaplib.IMAP4_SSL:
     for attempt in range(attempts):
         try:
-            mail = imaplib.IMAP4_SSL(imap_server)
-        except OSError:
+            mail = imaplib.IMAP4_SSL(imap_server, timeout=_IMAP_TIMEOUT_S)
+        except (imaplib.IMAP4.abort, OSError):
             # Connect/TLS handshake dropped: nothing to close, just retry.
             if attempt == attempts - 1:
                 raise
@@ -379,6 +396,49 @@ def _scrape_via_gmail_api(
     return email_list
 
 
+def _fetch_from_session(
+    mail: imaplib.IMAP4_SSL,
+    from_email: str,
+    cutoff_date: Optional[datetime],
+    max_results: Optional[int],
+) -> list:
+    """Read matching messages over a logged-in session; always logs it out."""
+    email_list = []
+    try:
+        # GMAIL_MAILBOX lets the personal inbox read "[Gmail]/All Mail": its filter
+        # labels Kimedics mail and skips the inbox. FROM+SINCE still bound the search.
+        mailbox = os.environ.get("GMAIL_MAILBOX", "INBOX").strip() or "INBOX"
+        status, data = mail.select(f'"{mailbox}"' if " " in mailbox else mailbox)
+        if status != "OK":
+            raise imaplib.IMAP4.error(f"select {mailbox} failed: {data!r}")
+
+        status, messages = mail.search(None, build_sender_search_criteria(from_email, cutoff_date))
+
+        if status != "OK" or not messages[0]:
+            return email_list
+
+        email_ids = messages[0].split()
+        for num in reversed(email_ids):
+            if max_results and len(email_list) >= max_results:
+                break
+            status, msg_data = mail.fetch(num, "(RFC822)")
+            if status != "OK" or not msg_data:
+                continue
+            msg = message_from_bytes(msg_data[0][1])
+            record = _message_to_record(msg, cutoff_date)
+            if record is not None:
+                email_list.append(record)
+
+        return email_list
+    finally:
+        # A leaked session lingers server-side and counts against Gmail's
+        # 15-connection cap, starving the other automations on this inbox.
+        try:
+            mail.logout()
+        except Exception:
+            pass
+
+
 def scrape_emails_from_sender(
     email_account: str,
     email_password: str,
@@ -427,36 +487,14 @@ def scrape_emails_from_sender(
             "Create one at https://myaccount.google.com/apppasswords"
         )
 
-    mail = _login_with_retry(imap_server, email_account, email_password)
-    email_list = []
-    try:
-        # GMAIL_MAILBOX lets the personal inbox read "[Gmail]/All Mail": its filter
-        # labels Kimedics mail and skips the inbox. FROM+SINCE still bound the search.
-        mailbox = os.environ.get("GMAIL_MAILBOX", "INBOX").strip() or "INBOX"
-        mail.select(f'"{mailbox}"' if " " in mailbox else mailbox)
-
-        status, messages = mail.search(None, build_sender_search_criteria(from_email, cutoff_date))
-
-        if status != "OK" or not messages[0]:
-            return email_list
-
-        email_ids = messages[0].split()
-        for num in reversed(email_ids):
-            if max_results and len(email_list) >= max_results:
-                break
-            status, msg_data = mail.fetch(num, "(RFC822)")
-            if status != "OK" or not msg_data:
-                continue
-            msg = message_from_bytes(msg_data[0][1])
-            record = _message_to_record(msg, cutoff_date)
-            if record is not None:
-                email_list.append(record)
-
-        return email_list
-    finally:
-        # A leaked session lingers server-side and counts against Gmail's
-        # 15-connection cap, starving the other automations on this inbox.
+    for attempt in range(_FETCH_ATTEMPTS):
+        # Login has its own retries, so only drops after login are retried here.
+        mail = _login_with_retry(imap_server, email_account, email_password)
         try:
-            mail.logout()
-        except Exception:
-            pass
+            return _fetch_from_session(mail, from_email, cutoff_date, max_results)
+        except (imaplib.IMAP4.error, OSError) as e:
+            if attempt == _FETCH_ATTEMPTS - 1 or not _is_connection_drop(e):
+                raise
+            print(f"Gmail IMAP dropped mid-fetch ({e}) — retrying on a fresh session")
+            time.sleep(_DROP_BACKOFF_S)
+    raise RuntimeError("unreachable")  # loop always returns or raises
