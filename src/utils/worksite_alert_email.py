@@ -105,12 +105,15 @@ def _cards(d: dict[str, Any]) -> list[tuple[str, str]]:
             "there is nothing else to do.", *letter(x)])
     for x in d["review"]:
         if x["kind"] == "missing":
-            add(x, "This job has no worksite, because no worksite in Salesforce matches the address.", [
+            add(x, "This job has no worksite, because the address doesn't clearly match one in Salesforce.", [
                 *shifts(x), ("Kimedics says", x["kimedics_address"] or "No address"),
                 *([("Closest in Salesforce", _place(x["closest"]["name"], x["closest"]["street"]))]
                   if x.get("closest") else []),
-            ], ["Check the office's full address, including the zip code.",
-                "Reply to this email with it, and the worksite will be added.", *letter(x)])
+            ], (["Check whether the closest one in Salesforce is the same office.",
+                 "If it is, reply \"Same office\" and the job will be linked to it. If not, reply with the "
+                 "office's full address, including the zip code."] if x.get("closest") else
+                ["Check the office's full address, including the zip code.",
+                 "Reply to this email with it, and the worksite will be linked or added."]) + letter(x))
         else:
             add(x, "The street number is different in Kimedics and Salesforce." if x["kind"] == "number"
                 else "Kimedics and Salesforce have different addresses for this office.", [

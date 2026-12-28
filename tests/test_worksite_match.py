@@ -105,6 +105,17 @@ def test_office_whose_name_already_exists_is_not_added_twice():
     assert wr._same_name({"accounts": [named]}, {**row, "practice_value": "9 - Cincinnati, OH (Newport)"}) is None
 
 
+def test_missing_worksite_with_a_close_match_asks_if_it_is_the_same_office():
+    from utils.worksite_alert_email import build_worksite_alert
+    x = {"kind": "missing", "practice_value": "4409 - Lake Jackson, TX", "job_name": "JN-1", "sf_job_id": "J",
+         "status": "Open", "shift_dates": [], "kimedics_address": "200 East Texas - 322",
+         "worksite_name": None, "worksite_street": None,
+         "closest": {"name": "Aspen Dental - Lake Jackson, TX", "street": "200 Texas 332"}}
+    d = {"instance_url": "https://x", "checked": 1, "bookings": [], "overrides": [], "corrected": [], "review": [x]}
+    text = build_worksite_alert(d)[2]
+    assert "200 Texas 332" in text and "Same office" in text and "will be added" not in text
+
+
 def test_owner_note_never_goes_to_the_client(monkeypatch):
     import utils.worksite_alert_email as we
     got = []
