@@ -149,7 +149,8 @@ def test_alert_never_tells_staff_to_edit_worksites():
     for kind in ("missing", "number", "different"):
         text = build_worksite_alert({"instance_url": "https://x", "checked": 1, "bookings": [], "overrides": [],
                                      "corrected": [], "review": [{**item, "kind": kind}]})[2]
-        assert "Reply to this email" in text and "on the worksite" not in text and "Pick the" not in text
+        assert "What to do:\n1. " in text and "Reply to this email" in text and "Pick the" not in text
+        assert "letter" not in text  # nobody is booked
 
 
 FIXED = {"job_name": "JN-1", "sf_job_id": "J", "status": "Closed", "practice_value": "4316 - Cincinnati",

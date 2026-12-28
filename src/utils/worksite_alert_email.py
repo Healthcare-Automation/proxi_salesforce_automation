@@ -30,107 +30,114 @@ def _place(name: Optional[str], street: Optional[str]) -> str:
     return ", ".join(x for x in ((name or "").replace("Aspen Dental - ", ""), street) if x) or "No worksite"
 
 
-def _card(x: dict, iu: str, color: str, lines: list[tuple[str, str]], action: str) -> tuple[str, str]:
+def _card(x: dict, iu: str, color: str, problem: str, lines: list[tuple[str, str]], steps: list[str]) -> tuple[str, str]:
+    """One item: what is wrong, the addresses to compare, then numbered steps."""
     meta = " · ".join(v for v in (x.get("job_name"), x.get("placement"), x.get("status")) if v)
     url = f"{iu.rstrip('/')}/{x['sf_job_id']}"
     rows = "".join(
-        f'<div style="margin-top:8px"><div style="font-size:12px;color:#667085">{escape(k)}</div>'
+        f'<div style="margin-top:8px"><div style="font-size:13px;color:#475467">{escape(k)}</div>'
         f'<div style="font-size:15px;color:#101828;font-weight:600">{escape(v)}</div></div>'
         for k, v in lines
     )
+    todo = "".join(f'<li style="margin:0 0 6px">{escape(t)}</li>' for t in steps)
     html = (
         f'<div style="border:1px solid #e4e7ec;border-left:4px solid {color};border-radius:6px;'
-        f'padding:14px 16px;margin:0 0 12px">'
-        f'<div style="font-size:16px;font-weight:700;color:#101828">{escape(x["practice_value"] or "")}</div>'
+        f'padding:14px 16px;margin:0 0 16px">'
+        f'<div style="font-size:17px;font-weight:700;color:#101828">{escape(x["practice_value"] or "")}</div>'
         f'<div style="font-size:13px;margin-top:2px"><a href="{escape(url)}" style="color:#175cd3">{escape(meta)}</a></div>'
-        f'{rows}<div style="font-size:14px;color:#344054;margin-top:10px;line-height:1.5">{escape(action)}</div></div>'
+        f'<div style="font-size:15px;color:{color};font-weight:600;margin-top:10px;line-height:1.4">{escape(problem)}</div>{rows}'
+        f'<div style="background:#f2f4f7;border-radius:6px;padding:12px 14px 6px;margin-top:14px">'
+        f'<div style="font-size:14px;font-weight:700;color:#101828;margin-bottom:6px">What to do</div>'
+        f'<ol style="margin:0;padding-left:20px;font-size:15px;color:#101828;line-height:1.45">{todo}</ol></div></div>'
     )
-    text = "\n".join([x["practice_value"] or "", meta, *(f"{k}: {v}" for k, v in lines), action, url, ""])
+    text = "\n".join([
+        x["practice_value"] or "", meta, problem, *(f"{k}: {v}" for k, v in lines),
+        "What to do:", *(f"{n}. {t}" for n, t in enumerate(steps, 1)), url, "",
+    ])
     return html, text
 
 
-def build_worksite_alert(d: dict[str, Any]) -> tuple[str, str, str]:
-    """(subject, html, text)"""
+def _cards(d: dict[str, Any]) -> list[tuple[str, str]]:
     iu = d["instance_url"]
-    check = len(d["bookings"]) + len(d["review"]) + len(d["overrides"])
-    # Only corrections that may have left a wrong letter behind; the rest need nobody.
-    resend = [x for x in d["corrected"] if x["shift_dates"]]
-    todo = check + len(resend)
-    subject = f"Action needed: {_n(todo, 'Aspen worksite address', 'Aspen worksite addresses')} to check"
+    urgent: list[tuple[str, tuple[str, str]]] = []
+    later: list[tuple[str, str]] = []
 
-    sections: list[tuple[str, str, list[tuple[str, str]]]] = []
-    if d["bookings"]:
-        sections.append((
-            "Upcoming shifts: booking and job don't match",
-            "The confirmation letter prints the address on the job, not the booking.",
-            [_card(x, iu, _RED, [
-                ("Shifts", _dates(x["shift_dates"])),
-                ("Booked at", _place(x["booked_name"], x["booked_street"])),
-                ("Letter will show", _place(x["worksite_name"], x["worksite_street"])),
-                ("Kimedics says", x["kimedics_address"] or "No address"),
-            ], "Reply to this email with the right address and it will be corrected. If a letter already "
-               "went out with the wrong address, it needs to be sent again after that.") for x in d["bookings"]],
-        ))
-    if resend:
-        sections.append((
-            "Corrected, but there are upcoming shifts",
-            "The job is fixed. Letters already sent still show the old address.",
-            [_card(x, iu, _RED, [
-                ("Shifts", _dates(x["shift_dates"])),
-                ("Was", _place(x["from_name"], x["from_street"])),
-                ("Now", _place(x["to_name"], x["to_street"])),
-            ], "Check the last letter sent for these shifts. If it shows the old address, send a new one.")
-             for x in resend],
-        ))
-    if d["review"] or d["overrides"]:
-        cards = []
-        for x in d["overrides"]:
-            cards.append(_card(x, iu, _AMBER, [
-                ("Kimedics says", x["kimedics_address"] or "No address"),
-                ("Salesforce has", _place(x["from_name"], x["from_street"])),
-                ("Matches Kimedics", _place(x["to_name"], x["to_street"])),
-            ], "This worksite was changed by hand, so it was left as is. If that was not intended, reply to this email."))
-        for x in d["review"]:
-            if x["kind"] == "missing":
-                act = "No worksite matches this address, so the job has none. Reply to this email with the right office address and it will be added."
-            elif x["kind"] == "number":
-                act = "Same street, different number. Reply to this email with the right one and it will be corrected."
-            else:
-                act = "These addresses don't match. Reply to this email with the right one and it will be corrected."
-            cards.append(_card(x, iu, _AMBER, [
+    def add(x: dict, *args) -> None:
+        if x["shift_dates"]:
+            urgent.append((min(x["shift_dates"]), _card(x, iu, _RED, *args)))
+        else:
+            later.append(_card(x, iu, _AMBER, *args))
+
+    def shifts(x: dict) -> list[tuple[str, str]]:
+        return [("Upcoming shifts", _dates(x["shift_dates"]))] if x["shift_dates"] else []
+
+    # A letter only matters when someone is booked.
+    def letter(x: dict) -> list[str]:
+        return [
+            "Check the last letter sent for these shifts. If its address is wrong, send a new one after "
+            "the correction is confirmed."
+        ] if x["shift_dates"] else []
+
+    for x in d["bookings"]:
+        add(x, "The booking and the job have different addresses. The letter prints the job's address.", [
+            *shifts(x),
+            ("Booked at", _place(x["booked_name"], x["booked_street"])),
+            ("Letter will show", _place(x["worksite_name"], x["worksite_street"])),
+            ("Kimedics says", x["kimedics_address"] or "No address"),
+        ], ["Check which address the dentist should go to.", "Reply to this email with that address.", *letter(x)])
+    for x in d["corrected"]:
+        if not x["shift_dates"]:
+            continue  # nothing left for anyone to do
+        add(x, "The job's address was wrong and is now corrected. A letter already sent may show the old one.", [
+            *shifts(x),
+            ("Old address (wrong)", _place(x["from_name"], x["from_street"])),
+            ("Correct address", _place(x["to_name"], x["to_street"])),
+        ], ["Open the last letter sent for these shifts and check the address.",
+            "If it shows the old address, send a new letter and tell the dentist.",
+            "If it shows the correct address, there is nothing else to do."])
+    for x in d["overrides"]:
+        add(x, "Someone changed this job's worksite by hand, and it doesn't match Kimedics.", [
+            *shifts(x),
+            ("Salesforce has", _place(x["from_name"], x["from_street"])),
+            ("Kimedics says", x["kimedics_address"] or "No address"),
+        ], ["Check which address is right.",
+            "If Kimedics is right, reply to this email with \"Use Kimedics\". If Salesforce is right, "
+            "there is nothing else to do.", *letter(x)])
+    for x in d["review"]:
+        if x["kind"] == "missing":
+            add(x, "This job has no worksite, because no worksite in Salesforce matches the address.", [
+                *shifts(x), ("Kimedics says", x["kimedics_address"] or "No address"),
+            ], ["Check the office's full address, including the zip code.",
+                "Reply to this email with it, and the worksite will be added.", *letter(x)])
+        else:
+            add(x, "The street number is different in Kimedics and Salesforce." if x["kind"] == "number"
+                else "Kimedics and Salesforce have different addresses for this office.", [
+                *shifts(x),
                 ("Kimedics says", x["kimedics_address"] or "No address"),
                 ("Salesforce has", _place(x["worksite_name"], x["worksite_street"])),
-                *([("Upcoming shifts", _dates(x["shift_dates"]))] if x["shift_dates"] else []),
-            ], act))
-        sections.append((
-            "Please check the address",
-            "These were too unclear to change automatically. Nothing was changed.", cards,
-        ))
-    intro = f"{_n(todo, 'item needs', 'items need')} a quick check."
-    foot = f"{d['checked']} Aspen offices checked against Kimedics."
+            ], ["Check which address is right for this office.", "Reply to this email with the right one.", *letter(x)])
+    return [c for _, c in sorted(urgent, key=lambda t: t[0])] + later
+
+
+def build_worksite_alert(d: dict[str, Any]) -> tuple[str, str, str]:
+    """(subject, html, text). Only items someone has to act on, soonest shift first."""
+    cards = _cards(d)
+    subject = f"Action needed: {_n(len(cards), 'Aspen worksite address', 'Aspen worksite addresses')} to check"
+    intro = "Please follow the steps under each one. You don't need to change any worksites in Salesforce."
+    foot = "You only get this email when something new needs a check."
     if d.get("still_open"):
         foot += f" {_n(d['still_open'], 'item', 'items')} from earlier emails still open."
-    foot += " You only get this email when something new comes up."
-
-    body = "".join(
-        f'<h2 style="font-size:17px;color:#101828;margin:26px 0 2px">{escape(t)} ({len(cs)})</h2>'
-        f'<div style="font-size:14px;color:#475467;margin:0 0 12px">{escape(sub)}</div>' + "".join(c[0] for c in cs)
-        for t, sub, cs in sections
-    )
     html = (
         '<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>'
         '<body style="margin:0;background:#f2f4f7;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Arial,sans-serif">'
         '<div style="max-width:620px;margin:0 auto;background:#ffffff;padding:24px 20px">'
-        '<div style="font-size:13px;color:#475467">Aspen worksite address check</div>'
-        f'<h1 style="font-size:22px;line-height:1.3;color:#101828;margin:4px 0 6px">{escape(subject)}</h1>'
-        f'<div style="font-size:15px;color:#344054">{escape(intro)}</div>{body}'
-        f'<div style="font-size:12px;color:#667085;border-top:1px solid #e4e7ec;margin-top:22px;padding-top:12px">{escape(foot)}</div>'
+        f'<h1 style="font-size:22px;line-height:1.3;color:#101828;margin:0 0 6px">{escape(subject)}</h1>'
+        f'<div style="font-size:15px;color:#344054;line-height:1.5;margin-bottom:18px">{escape(intro)}</div>'
+        + "".join(c[0] for c in cards) +
+        f'<div style="font-size:13px;color:#475467;border-top:1px solid #e4e7ec;margin-top:22px;padding-top:12px">{escape(foot)}</div>'
         '</div></body></html>'
     )
-    text = "\n".join([subject, "", intro, ""] + [
-        line for t, sub, cs in sections for line in (t.upper(), sub, "", *(c[1] for c in cs))
-    ] + [foot])
-    return subject, html, text
+    return subject, html, "\n".join([subject, "", intro, "", *(c[1] for c in cards), foot])
 
 
 def send_worksite_alert(d: dict[str, Any], recipients: Optional[Sequence[str]] = None) -> bool:
