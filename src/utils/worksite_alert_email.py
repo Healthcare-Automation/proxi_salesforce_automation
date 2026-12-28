@@ -107,6 +107,8 @@ def _cards(d: dict[str, Any]) -> list[tuple[str, str]]:
         if x["kind"] == "missing":
             add(x, "This job has no worksite, because no worksite in Salesforce matches the address.", [
                 *shifts(x), ("Kimedics says", x["kimedics_address"] or "No address"),
+                *([("Closest in Salesforce", _place(x["closest"]["name"], x["closest"]["street"]))]
+                  if x.get("closest") else []),
             ], ["Check the office's full address, including the zip code.",
                 "Reply to this email with it, and the worksite will be added.", *letter(x)])
         else:
@@ -138,6 +140,24 @@ def build_worksite_alert(d: dict[str, Any]) -> tuple[str, str, str]:
         '</div></body></html>'
     )
     return subject, html, "\n".join([subject, "", intro, "", *(c[1] for c in cards), foot])
+
+
+def send_owner_note(added: list[dict], failed: list[str], instance_url: str) -> bool:
+    """Internal only: worksites added in a city that already had one, and anything that failed."""
+    lines = [
+        f"Added: {e.get('display_label')}, {e.get('street')} (Kimedics: {e.get('practice_value')})\n"
+        f"{instance_url.rstrip('/')}/{e.get('salesforce_account_id')}"
+        for e in added
+    ] + [f"Failed: {f}" for f in failed]
+    subject = (
+        f"Worksite check: {len(added)} added automatically" + (f", {len(failed)} failed" if failed else "")
+    )
+    text = "\n\n".join([
+        "Added because Kimedics has a full address that matches no existing worksite. "
+        "If one looks wrong, fix it in Salesforce." if added else "These need a look.", *lines,
+    ])
+    html = "".join(f"<p>{escape(p).replace(chr(10), '<br>')}</p>" for p in text.split("\n\n"))
+    return _send(subject, html, text, recipients=ALERT_RECIPIENTS)
 
 
 def send_worksite_alert(d: dict[str, Any], recipients: Optional[Sequence[str]] = None) -> bool:

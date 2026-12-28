@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any, Optional
 
 from utils.address_display_format import (
@@ -51,6 +52,22 @@ def _account_extra_fields() -> dict[str, Any]:
     return obj if isinstance(obj, dict) else {}
 
 
+def worksite_name_from_practice(practice_value: Optional[str], city: str, state: str) -> str:
+    """``"4469 - Chicago (Burbank), IL"`` -> ``"Aspen Dental - Chicago (Burbank), IL"``.
+
+    Falls back to the city name when Kimedics gives no neighborhood.
+    """
+    hood = re.search(r"\(([^()]+)\)", practice_value or "") or re.search(r"\(([^()]+)\)", city or "")
+    plain = _plain_city(city)
+    return format_worksite_account_name(f"{plain} ({hood[1].strip()})" if hood else plain, state)
+
+
+def _plain_city(city: Optional[str]) -> str:
+    """City as it prints on a letter: no office number, no neighborhood in brackets."""
+    c = re.sub(r"^\s*\d{3,5}\s*[-–—]\s*", "", re.sub(r"\s*\([^)]*\)", "", city or ""))
+    return c.strip() or (city or "").strip()
+
+
 def create_worksite_account(
     conn,
     city: str,
@@ -62,6 +79,8 @@ def create_worksite_account(
     schema: str = "public",
     run_id: Optional[int] = None,
     job_id_for_log: Optional[str] = None,
+    practice_value: Optional[str] = None,
+    reason: Optional[str] = None,
 ) -> Optional[str]:
     """
     Create a worksite Account and return its Id. Callers decide that none exists first:
@@ -77,7 +96,7 @@ def create_worksite_account(
         log_job_event,
     )
 
-    c = (city or "").strip()
+    c = _plain_city(city)
     st = (state or "").strip()
     if not c or not st:
         return None
@@ -88,8 +107,8 @@ def create_worksite_account(
     if not _env_truthy("PROXI_SF_CREATE_WORKSITES"):
         return None
 
-    display = format_worksite_account_name(c, st)
-    raw_ship = (address_line or "").strip()
+    display = worksite_name_from_practice(practice_value, city, st)
+    raw_ship = re.sub(r"\s*\([^)]*\)", "", address_line or "").strip()  # "(Scottsdale Shopping Center)"
     ship_street = format_us_address_line_for_display(raw_ship) if raw_ship else None
     if ship_street == "":
         ship_street = None
@@ -140,15 +159,16 @@ def create_worksite_account(
         new_id = (resp.get("id") or "").strip()
         if not new_id:
             raise RuntimeError(f"Account create returned no id: {resp!r}")
-        upsert_worksite_account_id_for_location(
-            conn,
-            c,
-            st,
-            salesforce_account_id=new_id,
-            display_label=display,
-            source="sf_account_create",
-            schema=schema,
-        )
+        if reason != "new_office_in_city":  # that map holds one worksite per city
+            upsert_worksite_account_id_for_location(
+                conn,
+                c,
+                st,
+                salesforce_account_id=new_id,
+                display_label=display,
+                source="sf_account_create",
+                schema=schema,
+            )
         if job_id_for_log:
             log_job_event(
                 conn,
@@ -164,6 +184,9 @@ def create_worksite_account(
                     "parent_id_sent": bool(fields.get("ParentId")),
                     "salesforce_account_id": new_id,
                     "display_label": display,
+                    "street": ship_street,
+                    "practice_value": practice_value,
+                    "reason": reason,
                 },
             )
         return new_id

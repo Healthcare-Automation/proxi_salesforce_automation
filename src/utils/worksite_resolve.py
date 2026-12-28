@@ -7,6 +7,7 @@ and "never overwrite a person's choice" hold everywhere.
 Audit events (``job_event_log``)
   worksite_corrected      automation moved a job to the worksite matching Kimedics' address
   worksite_team_override  a person's worksite disagrees with Kimedics; kept, reported once
+  worksite_created        automation added a worksite; ``reason`` says why it was safe
   worksite_confirmed      a person's choice for an office + address; never overridden
 """
 
@@ -18,6 +19,7 @@ from typing import Any, Optional
 
 from utils.worksite_match import (
     CREATE,
+    HOLD,
     KEEP,
     MATCH,
     MOVE,
@@ -25,9 +27,11 @@ from utils.worksite_match import (
     client_code,
     compare_streets,
     decide_worksite,
+    house_number,
 )
 
 WORKSITE_FIELD = "Job_Worksite_Location_1__c"
+CREATE_FAILED = "create_failed"
 _CACHE_SECONDS = 120
 _cache: dict[str, Any] = {}
 
@@ -89,7 +93,9 @@ def _confirmed_id(ctx: dict[str, Any], row: dict) -> Optional[str]:
     return None
 
 
-def _decide(ctx: dict[str, Any], row: dict, current_id: Optional[str]) -> Decision:
+def _decide(
+    ctx: dict[str, Any], row: dict, current_id: Optional[str], office_addresses: Any = ()
+) -> Decision:
     return decide_worksite(
         address=row.get("address_line"),
         city=row.get("city"),
@@ -98,15 +104,99 @@ def _decide(ctx: dict[str, Any], row: dict, current_id: Optional[str]) -> Decisi
         accounts=ctx["accounts"],
         automation_ids=ctx["automation_ids"],
         confirmed_id=_confirmed_id(ctx, row),
+        office_addresses=office_addresses,
     )
 
 
-def _create(conn, row: dict, *, schema: str, run_id: Optional[int]) -> Decision:
-    """The city has no worksite at all: re-check against fresh data, then create one."""
-    from utils.sf_worksite_create import create_worksite_account
+def _office_addresses(conn, row: dict, schema: str) -> set[str]:
+    """Every address this office number has had, in Kimedics and on its Salesforce jobs."""
+    from utils.salesforce import query_all
 
+    code = client_code(row.get("practice_value"))
+    if not code:
+        return set()
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT practice_value, address_line FROM {schema}.job_current "
+            "WHERE practice_value LIKE %s AND job_id <> %s",
+            (f"%{code}%", str(row.get("job_id") or "")),
+        )
+        found = [(p, a) for p, a in cur.fetchall() if house_number(a)]
+    iu, at = _token()
+    for j in query_all(
+        iu, at,
+        "SELECT Job_Client_Job_Id__c, Job_Worksite_Location_1__r.ShippingStreet FROM Job__c "
+        f"WHERE Job_Client_Job_Id__c LIKE '%{code}%' AND {WORKSITE_FIELD} != null",
+    ):
+        street = (j.get("Job_Worksite_Location_1__r") or {}).get("ShippingStreet")
+        found.append((j.get("Job_Client_Job_Id__c"), street or ""))
+    return {a for p, a in found if client_code(p) == code}
+
+
+def _exists_outside_aspen_list(ctx: dict[str, Any], row: dict) -> bool:
+    """An account at this address that is not under Aspen's parent account."""
+    from utils.address_normalize import normalize_state
+    from utils.salesforce import query_all
+
+    num = house_number(row.get("address_line"))
+    if not num:
+        return False
+    listed = {a["Id"] for a in ctx["accounts"]}
+    iu, at = _token()
+    for a in query_all(
+        iu, at,
+        "SELECT Id, ShippingStreet, ShippingState, BillingStreet, BillingState FROM Account "
+        f"WHERE ShippingStreet LIKE '%{num}%' OR BillingStreet LIKE '%{num}%'",
+    ):
+        if a["Id"] in listed:
+            continue
+        for kind in ("Shipping", "Billing"):
+            street, st = (a.get(f"{kind}Street") or ""), normalize_state(a.get(f"{kind}State"))
+            at_num = street[max(street.lower().find(num), 0):]  # skip a business name in front
+            if compare_streets(row.get("address_line"), at_num) == MATCH and (
+                not st or st == normalize_state(row.get("state"))
+            ):
+                return True
+    return False
+
+
+def _same_name(ctx: dict[str, Any], row: dict) -> Optional[str]:
+    from utils.sf_worksite_create import worksite_name_from_practice
+
+    def key(name: Optional[str]) -> str:
+        return "".join(ch for ch in (name or "").lower() if ch.isalnum())
+
+    want = key(worksite_name_from_practice(row.get("practice_value"), row.get("city") or "", row.get("state") or ""))
+    return next((a["Id"] for a in ctx["accounts"] if key(a.get("Name")) == want), None)
+
+
+def vet_create(conn, row: dict, *, schema: str = "public") -> Decision:
+    """CREATE only when nothing in Salesforce or this office's history says otherwise. No writes."""
     ctx = load_context(conn, refresh=True, schema=schema)
     decision = _decide(ctx, row, None)
+    if decision.action != CREATE:
+        return decision
+    if not client_code(row.get("practice_value")):
+        return Decision(HOLD, None, "no_office_number")
+    decision = _decide(ctx, row, None, _office_addresses(conn, row, schema))
+    same_name = _same_name(ctx, row)
+    if decision.action == CREATE and same_name:
+        # That office is already here, so the Kimedics address is probably the wrong part.
+        return Decision(HOLD, None, "office_name_exists", (same_name,))
+    if decision.action == CREATE and _exists_outside_aspen_list(ctx, row):
+        return Decision(HOLD, None, "exists_outside_aspen_list")
+    return decision
+
+
+def _create(conn, row: dict, *, schema: str, run_id: Optional[int]) -> Decision:
+    """Looks like a new office: re-check against fresh data and its history, then create one."""
+    from utils.sf_worksite_create import create_worksite_account
+
+    with conn.cursor() as cur:  # one creator at a time, or two runs could add the same office
+        cur.execute("SELECT pg_try_advisory_xact_lock(hashtext('proxi_worksite_create'))")
+        if not cur.fetchone()[0]:
+            return Decision(HOLD, None, CREATE_FAILED)
+    decision = vet_create(conn, row, schema=schema)
     if decision.action != CREATE:
         return decision
     iu, at = _token()
@@ -120,9 +210,12 @@ def _create(conn, row: dict, *, schema: str, run_id: Optional[int]) -> Decision:
         schema=schema,
         run_id=run_id,
         job_id_for_log=(row.get("job_id") or "").strip() or None,
+        practice_value=row.get("practice_value"),
+        reason=decision.reason,
     )
     if not wid:
-        return decision
+        # The job is still created, with a blank worksite; the 30-minute check tries again.
+        return Decision(HOLD, None, CREATE_FAILED)
     _cache.clear()
     return Decision(MOVE, wid, "created")
 

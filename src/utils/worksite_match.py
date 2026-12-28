@@ -7,8 +7,10 @@ Order of trust in :func:`decide_worksite`:
   1. a worksite a person confirmed for this client ID
   2. the worksite already on the job, when its address agrees with Kimedics
   3. exactly one worksite in the state with the same street address
-  4. the only worksite in the city, when the street is similar or cannot be compared
-  5. otherwise leave whatever is there and flag it (or create, when the city has none)
+  4. the only worksite in the city, when the address is a near miss or cannot be compared
+  5. no worksite on the job: create one, when the city has none or the address is clearly a
+     new office there (see :func:`new_office_blocker`)
+  6. otherwise leave whatever is there and flag it
 """
 
 from __future__ import annotations
@@ -77,6 +79,11 @@ def _parse(street: Optional[str]) -> Optional[tuple[str, list[str], set[str]]]:
         or toks
     )
     return (m[1], core, dirs) if core else None
+
+
+def house_number(street: Optional[str]) -> Optional[str]:
+    p = _parse(street)
+    return p[0] if p else None
 
 
 def compare_streets(a: Optional[str], b: Optional[str]) -> str:
@@ -148,6 +155,57 @@ def _one_place(accounts: Sequence[Mapping[str, Any]]) -> bool:
     return all(compare_streets(first, a.get("ShippingStreet")) == MATCH for a in accounts[1:])
 
 
+def _numbers_close(a: str, b: str) -> bool:
+    """One digit changed, dropped, added or swapped: "912" / "92", "296" / "269"."""
+    if a == b or sorted(a) == sorted(b):
+        return True
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    short, long_ = sorted((a, b), key=len)
+    return len(long_) - len(short) == 1 and any(long_[:i] + long_[i + 1:] == short for i in range(len(long_)))
+
+
+def _could_be(a: Optional[str], b: Optional[str]) -> bool:
+    rel = compare_streets(a, b)
+    if rel != SIMILAR:
+        return rel in (MATCH, UNKNOWN)
+    return _numbers_close(_parse(a)[0], _parse(b)[0])  # type: ignore[index]
+
+
+def new_office_blocker(
+    address: Optional[str],
+    city: Optional[str],
+    in_state: Sequence[Mapping[str, Any]],
+    office_addresses: Collection[str] = (),
+) -> Optional[tuple[str, Optional[str]]]:
+    """(why this address is NOT safe to add as a new worksite, closest worksite id), or None.
+
+    ``office_addresses``: every address this Kimedics office number has had before.
+    A wrong "add" makes a duplicate worksite; a wrong "don't" only asks a person.
+    """
+    p = _parse(address)
+    if not p:
+        return "address_incomplete", None
+    for known in office_addresses:
+        if compare_streets(address, known) != MATCH:
+            return "office_had_other_address", None
+    for a in in_state:
+        rel = compare_streets(address, a.get("ShippingStreet"))
+        same_city = _place(a)[0] == _city(city)
+        q = _parse(a.get("ShippingStreet"))
+        if rel == MATCH:
+            return "already_exists", a["Id"]
+        if same_city and rel in (SIMILAR, UNKNOWN):
+            return "close_to_existing", a["Id"]
+        if not q:
+            continue
+        if p[0] == q[0] and len(p[0]) >= 3:
+            return "same_number_other_street", a["Id"]  # one place written two ways, or a neighbouring city
+        if _numbers_close(p[0], q[0]) and (rel == SIMILAR or (same_city and len(p[0]) >= 4)):
+            return "close_to_existing", a["Id"]
+    return None
+
+
 def decide_worksite(
     *,
     address: Optional[str],
@@ -157,6 +215,7 @@ def decide_worksite(
     accounts: Sequence[Mapping[str, Any]],
     automation_ids: Collection[str] = (),
     confirmed_id: Optional[str] = None,
+    office_addresses: Collection[str] = (),
 ) -> Decision:
     by_id = {a["Id"]: a for a in accounts if a.get("Id")}
     cur = (current_id or "").strip() or None
@@ -196,13 +255,21 @@ def decide_worksite(
             return Decision(HOLD, cur, "address_not_found")
         if not _city(city) or not st:
             return Decision(HOLD, None, "missing_city_or_state")
-        return Decision(CREATE, None, "no_worksite_in_city")
-    if _one_place(local):
-        rel = {compare_streets(address, a.get("ShippingStreet")) for a in local}
-        if CONFLICT not in rel:
+    elif _one_place(local):
+        # Same road, very different number: could be a second office, so not "the only one".
+        if all(_could_be(address, a.get("ShippingStreet")) for a in local) or (
+            cur in local_ids and all(compare_streets(address, a.get("ShippingStreet")) != CONFLICT for a in local)
+        ):
             local_orig = [a for a in local if a["Id"] not in automation_ids]
             if cur in local_ids and (cur not in automation_ids or not local_orig):
                 return Decision(KEEP, cur, "only_worksite_in_city")
             if len(local) == 1 or len(local_orig) == 1:
                 return go((local_orig or local)[0]["Id"], "only_worksite_in_city")
-    return Decision(HOLD, cur, "address_not_found", local_ids)
+    if cur:
+        # Never add one for a job that already has a worksite: Kimedics may have the typo.
+        return Decision(HOLD, cur, "address_not_found", local_ids)
+    blocker = new_office_blocker(address, city, in_state, office_addresses)
+    if blocker:
+        reason, closest = blocker
+        return Decision(HOLD, None, reason, (closest,) if closest else ())
+    return Decision(CREATE, None, "new_office_in_city" if local else "no_worksite_in_city", local_ids)

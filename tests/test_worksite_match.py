@@ -67,10 +67,50 @@ def test_office_filed_under_neighbouring_city():
     assert (d.action, d.worksite_id) == (MOVE, "OKE")
 
 
-def test_unknown_address_is_held_not_guessed():
-    new = decide("7969 S Cicero Ave, Chicago, IL", "Chicago", "IL")
-    assert (new.action, new.worksite_id) == (HOLD, None)
-    assert decide("7969 S Cicero Ave, Chicago, IL", "Chicago", "IL", "ROG").worksite_id == "ROG"
+def test_new_office_in_a_city_with_worksites_is_added():
+    d = decide("4100 Colerain Ave, Cincinnati OH", "Cincinnati", "OH")
+    assert (d.action, d.reason) == (CREATE, "new_office_in_city")
+
+
+def test_job_with_a_worksite_never_triggers_an_add():
+    d = decide("4100 Colerain Ave, Cincinnati OH", "Cincinnati", "OH", cur="OAK")
+    assert (d.action, d.worksite_id) == (HOLD, "OAK")
+
+
+@pytest.mark.parametrize("address,history,reason", [
+    ("Cincinnati, OH", (), "address_incomplete"),
+    ("Ridge Avenue, Cincinnati OH", (), "address_incomplete"),
+    ("4802 Ridge Ave, Cincinnati OH", (), "close_to_existing"),
+    ("4820 Commerce Dr, Cincinnati OH", (), "same_number_other_street"),
+    ("4100 Colerain Ave, Cincinnati OH", ("4820 Ridge Ave",), "office_had_other_address"),
+])
+def test_doubtful_addresses_are_never_added(address, history, reason):
+    d = decide(address, "Cincinnati", "OH", office_addresses=history)
+    assert (d.action, d.worksite_id, d.reason) == (HOLD, None, reason)
+
+
+@pytest.mark.parametrize("practice,city,want", [
+    ("4469 - Chicago (Burbank), IL", "Chicago", "Aspen Dental - Chicago (Burbank), IL"),
+    ("1101 - Peoria, IL", "Peoria", "Aspen Dental - Peoria, IL"),
+])
+def test_new_worksite_name(practice, city, want):
+    from utils.sf_worksite_create import worksite_name_from_practice
+    assert worksite_name_from_practice(practice, city, "IL") == want
+
+
+def test_office_whose_name_already_exists_is_not_added_twice():
+    named = {**ALL[0], "Name": "Aspen Dental - Cincinnati (Oakley), OH", "Id": "N"}
+    row = {"practice_value": "4316 - Cincinnati, OH (Oakley)", "city": "Cincinnati", "state": "OH"}
+    assert wr._same_name({"accounts": [named]}, row) == "N"
+    assert wr._same_name({"accounts": [named]}, {**row, "practice_value": "9 - Cincinnati, OH (Newport)"}) is None
+
+
+def test_owner_note_never_goes_to_the_client(monkeypatch):
+    import utils.worksite_alert_email as we
+    got = []
+    monkeypatch.setattr(we, "_send", lambda *a, recipients=None: got.append(recipients) or True)
+    assert we.send_owner_note([{"display_label": "X", "street": "1 A St"}], [], "https://x")
+    assert got == [we.ALERT_RECIPIENTS] and not any("proxidocs" in r for r in got[0])
 
 
 def test_only_worksite_in_city_tolerates_a_typo():
@@ -168,6 +208,7 @@ def test_only_corrections_with_upcoming_shifts_are_emailed(monkeypatch, fixed_sh
         "corrected": [{**FIXED, "key": "quiet", "shift_dates": []},
                       {**FIXED, "key": "k", "shift_dates": fixed_shifts}]})
     monkeypatch.setattr(wc, "sent_keys", lambda *a: set())
+    monkeypatch.setattr(wc, "_note_to_owner", lambda *a: None)
     monkeypatch.setattr("utils.pipeline_watchdog.record_heartbeat", lambda *a: None)
     monkeypatch.setattr("utils.supabase_db.log_job_event", lambda conn, **k: logged.append(k["payload"]))
     monkeypatch.setattr("utils.worksite_alert_email.send_worksite_alert", lambda d: sent.append(d) or True)

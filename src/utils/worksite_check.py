@@ -13,10 +13,10 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from utils.worksite_match import (
-    CONFLICT, HOLD, MATCH, MOVE, SIMILAR, client_code, client_codes_conflict, compare_streets,
+    CONFLICT, CREATE, HOLD, MATCH, MOVE, SIMILAR, client_code, client_codes_conflict, compare_streets,
 )
 from utils.worksite_resolve import (
-    WORKSITE_FIELD, _describe, _token, change_payload, decide_for_salesforce_job, describe_unlisted, load_context,
+    CREATE_FAILED, WORKSITE_FIELD, _create, _describe, _token, change_payload, decide_for_salesforce_job, describe_unlisted, load_context,
 )
 
 HEARTBEAT = "worksite_check"
@@ -116,6 +116,16 @@ def collect(conn, *, apply: bool = True) -> dict[str, Any]:
         d = decide_for_salesforce_job(
             conn, r, sf_job_id=j["Id"], current_id=cur, dry_run=not apply
         )
+        if d.action == CREATE and apply and proxi_sf_writes_enabled():
+            try:
+                d = _create(conn, r, schema="public", run_id=None)
+                conn.commit()
+                ctx = load_context(conn)
+            except Exception as exc:
+                conn.rollback()
+                failed.append(f"{j['Name']}: {str(exc)[:200]}")
+        if d.reason == CREATE_FAILED:
+            failed.append(f"{j['Name']} ({r['practice_value']}): could not add its worksite")
         if d.action == MOVE and d.worksite_id and apply and proxi_sf_writes_enabled():
             try:
                 update_job_record(iu, at, "Job__c", j["Id"], {WORKSITE_FIELD: d.worksite_id})
@@ -135,9 +145,10 @@ def collect(conn, *, apply: bool = True) -> dict[str, Any]:
             "shift_dates": [s["Shift_Date__c"] for s in shifts.get(j["Id"], [])],
         }
         rel = compare_streets(r["address_line"], ws["street"])
-        if d.action == HOLD or (d.reason == "only_worksite_in_city" and rel == SIMILAR):
+        if (d.action == HOLD and d.reason != CREATE_FAILED) or (d.reason == "only_worksite_in_city" and rel == SIMILAR):
             review.append({
                 **base,
+                "closest": _describe(ctx, d.candidate_ids[0]) if not cur and len(d.candidate_ids) == 1 else None,
                 "kind": "missing" if not cur else ("number" if rel == SIMILAR else "different"),
                 "key": f"review|{j['Id']}|{cur}|{r['address_line']}|{ws['street']}",
             })
@@ -188,6 +199,25 @@ def in_office_hours(now: Optional[datetime] = None) -> bool:
     return 8 <= et.hour < 19
 
 
+def _note_to_owner(conn, res: dict[str, Any]) -> None:
+    """Tell Andy (never the client) about worksites added next to existing ones, and failures."""
+    from utils.supabase_db import log_job_event
+    from utils.worksite_alert_email import send_owner_note
+
+    seen = sent_keys(conn, "owner")
+    added = [
+        e for e in _load_events(conn, "worksite_created")
+        if e.get("reason") == "new_office_in_city" and e["key"] not in seen
+    ]
+    failed = [f for f in res["failed"] if f"failed|{f}" not in seen]
+    if (added or failed) and send_owner_note(added, failed, res["instance_url"]):
+        log_job_event(
+            conn, job_id=_EVENT_JOB_ID, event_type="worksite_alert_sent",
+            payload={"audience": "owner", "keys": [e["key"] for e in added] + [f"failed|{f}" for f in failed]},
+        )
+        conn.commit()
+
+
 def run_worksite_check(conn, *, apply: bool = True, force_send: bool = False) -> dict[str, Any]:
     from utils.pipeline_watchdog import record_heartbeat
     from utils.supabase_db import log_job_event
@@ -196,6 +226,8 @@ def run_worksite_check(conn, *, apply: bool = True, force_send: bool = False) ->
     )
 
     res = collect(conn, apply=apply)
+    if apply:
+        _note_to_owner(conn, res)
     record_heartbeat(conn, HEARTBEAT)
     conn.commit()
     seen = sent_keys(conn, WORKSITE_ALERT_AUDIENCE)
