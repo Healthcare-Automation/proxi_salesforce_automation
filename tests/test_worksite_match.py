@@ -136,6 +136,22 @@ def test_lookup_failure_leaves_salesforce_alone(ctx, monkeypatch):
     assert apply("SPR", {wr.WORKSITE_FIELD: "OAK"}) == ({}, None)
 
 
+def test_stray_duplicate_is_named_and_counts_as_same_address(monkeypatch):
+    monkeypatch.setattr(wr, "describe_unlisted", lambda wid: {
+        "id": wid, "name": "Stray", "street": "4820 Ridge Ave", "city": "Cincinnati"})
+    p = wr.change_payload({"accounts": ALL}, dict(ROW), "J", "STRAY", "OAK", "address_match")
+    assert p["from_name"] == "Stray" and p["same_address"]
+
+
+def test_alert_never_tells_staff_to_edit_worksites():
+    item = {"job_name": "JN-1", "sf_job_id": "J", "status": "Open", "practice_value": "1 - X", "shift_dates": [],
+            "kimedics_address": "1 A St", "worksite_name": "X", "worksite_street": "2 A St"}
+    for kind in ("missing", "number", "different"):
+        text = build_worksite_alert({"instance_url": "https://x", "checked": 1, "bookings": [], "overrides": [],
+                                     "corrected": [], "review": [{**item, "kind": kind}]})[2]
+        assert "Reply to this email" in text and "on the worksite" not in text and "Pick the" not in text
+
+
 def test_alert_email_wording():
     x = {"job_name": "JN-1", "sf_job_id": "J", "status": "Closed", "practice_value": "4316 - Cincinnati",
          "from_name": "A", "from_street": "1 A St", "to_name": "B", "to_street": "2 B St", "shift_dates": []}

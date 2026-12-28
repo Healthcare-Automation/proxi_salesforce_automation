@@ -71,8 +71,8 @@ def build_worksite_alert(d: dict[str, Any]) -> tuple[str, str, str]:
                 ("Booked at", _place(x["booked_name"], x["booked_street"])),
                 ("Letter will show", _place(x["worksite_name"], x["worksite_street"])),
                 ("Kimedics says", x["kimedics_address"] or "No address"),
-            ], "Check which one is right and fix the job or the booking. If a letter already went out "
-               "with the wrong address, send a new one.") for x in d["bookings"]],
+            ], "Reply to this email with the right address and it will be corrected. If a letter already "
+               "went out with the wrong address, it needs to be sent again after that.") for x in d["bookings"]],
         ))
     if resend:
         sections.append((
@@ -92,16 +92,14 @@ def build_worksite_alert(d: dict[str, Any]) -> tuple[str, str, str]:
                 ("Kimedics says", x["kimedics_address"] or "No address"),
                 ("Salesforce has", _place(x["from_name"], x["from_street"])),
                 ("Matches Kimedics", _place(x["to_name"], x["to_street"])),
-            ], "This worksite was changed by hand, so it was left as is. If that was intended, nothing to do."))
+            ], "This worksite was changed by hand, so it was left as is. If that was not intended, reply to this email."))
         for x in d["review"]:
             if x["kind"] == "missing":
-                act = "No worksite matches this address, so the job has none. Pick the right worksite on the job, or add it."
+                act = "No worksite matches this address, so the job has none. Reply to this email with the right office address and it will be added."
             elif x["kind"] == "number":
-                act = ("Same street, different number. If Kimedics is right, correct the street address on the "
-                       "worksite. If Salesforce is right, reply to this email.")
+                act = "Same street, different number. Reply to this email with the right one and it will be corrected."
             else:
-                act = ("These addresses don't match. If it's the right office, correct the street address on the "
-                       "worksite. If not, pick the right worksite on the job.")
+                act = "These addresses don't match. Reply to this email with the right one and it will be corrected."
             cards.append(_card(x, iu, _AMBER, [
                 ("Kimedics says", x["kimedics_address"] or "No address"),
                 ("Salesforce has", _place(x["worksite_name"], x["worksite_street"])),

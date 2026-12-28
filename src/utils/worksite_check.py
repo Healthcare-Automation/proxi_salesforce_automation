@@ -13,10 +13,10 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from utils.worksite_match import (
-    CONFLICT, HOLD, MOVE, SIMILAR, client_code, client_codes_conflict, compare_streets,
+    CONFLICT, HOLD, MATCH, MOVE, SIMILAR, client_code, client_codes_conflict, compare_streets,
 )
 from utils.worksite_resolve import (
-    WORKSITE_FIELD, _describe, _token, change_payload, decide_for_salesforce_job, load_context,
+    WORKSITE_FIELD, _describe, _token, change_payload, decide_for_salesforce_job, describe_unlisted, load_context,
 )
 
 HEARTBEAT = "worksite_check"
@@ -159,6 +159,10 @@ def collect(conn, *, apply: bool = True) -> dict[str, Any]:
     conn.commit()
 
     def with_job(e: dict) -> dict:
+        if e.get("from_id") and not e.get("from_name"):  # logged before unlisted records were named
+            a = describe_unlisted(e["from_id"])
+            e = {**e, "from_name": a["name"], "from_street": a["street"],
+                 "same_address": compare_streets(a["street"], e.get("to_street")) == MATCH}
         j = jobs.get(e.get("sf_job_id")) or {}
         return {
             **e, "job_name": j.get("Name"), "status": j.get("Job_Status__c"),
@@ -170,7 +174,7 @@ def collect(conn, *, apply: bool = True) -> dict[str, Any]:
         "instance_url": iu,
         "failed": failed,
         "corrected": [
-            with_job(e) for e in _load_events(conn, "worksite_corrected")
+            e for e in map(with_job, _load_events(conn, "worksite_corrected"))
             if not e.get("same_address") and e.get("from_id")
         ],
         "overrides": [with_job(e) for e in _load_events(conn, "worksite_team_override")],

@@ -168,8 +168,30 @@ def _describe(ctx: dict[str, Any], wid: Optional[str]) -> dict[str, Optional[str
     return {"id": wid, "name": a.get("Name"), "street": a.get("ShippingStreet"), "city": a.get("ShippingCity")}
 
 
+def describe_unlisted(wid: str) -> dict[str, Optional[str]]:
+    """An account that is not under Aspen's parent account (usually a stray duplicate)."""
+    from utils.salesforce import query_all
+
+    iu, at = _token()
+    found = query_all(
+        iu, at,
+        "SELECT Name, ShippingStreet, ShippingCity, BillingStreet FROM Account "
+        f"WHERE Id = '{wid}'",
+    )
+    a = found[0] if found else {}
+    return {
+        "id": wid, "name": a.get("Name"), "city": a.get("ShippingCity"),
+        "street": a.get("ShippingStreet") or a.get("BillingStreet"),
+    }
+
+
 def change_payload(ctx: dict[str, Any], row: dict, sf_job_id: str, old: Optional[str], new: Optional[str], reason: str) -> dict:
     a, b = _describe(ctx, old), _describe(ctx, new)
+    if old and not a["name"]:
+        try:
+            a = describe_unlisted(old)
+        except Exception as exc:
+            print(f"[worksite] could not read previous worksite {old}: {exc}")
     return {
         "sf_job_id": sf_job_id,
         "practice_value": row.get("practice_value"),
