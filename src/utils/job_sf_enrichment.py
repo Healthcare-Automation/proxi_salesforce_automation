@@ -2,8 +2,9 @@
 Fill Salesforce-oriented columns on a parsed job row using Supabase lookup tables.
 
 Worksite Account Id:
-- Prefer ``sf_worksite_location_map`` (city + state).
-- Optionally create a new Salesforce Account + map row when ``PROXI_SF_CREATE_WORKSITES=true``.
+- Matched on street address (``utils.worksite_match``); a city can hold several offices.
+- Never created here. ``sf_job_supabase_resolve`` / ``sf_scrape_sync`` create one when the
+  city has no worksite at all. Anything unclear is left blank and flagged.
 
 ``sf_job_id`` still comes from practice / external-id matching or the create-job path in
 ``sf_job_supabase_resolve``.
@@ -63,31 +64,17 @@ def enrich_cleaned_row_salesforce_fields(
     if not (cleaned.get("sf_primary_account_id") or "").strip() and local.get("primary_id"):
         cleaned["sf_primary_account_id"] = local["primary_id"]
 
-    # Worksite Account Id: location map + optional Salesforce Account create
-    if not (cleaned.get("sf_worksite_account_id") or "").strip() and city and state:
+    # Worksite Account Id: by street address (never by city alone). For a job already in
+    # Salesforce the field sync re-decides against the live record, so keep what we have.
+    if not (cleaned.get("sf_worksite_account_id") or "").strip():
         try:
-            from utils.supabase_db import fetch_worksite_account_id_for_location
-            from utils.sf_worksite_create import fetch_or_create_worksite_account_id
-            from utils.sf_scrape_sync import _rest_token_from_env
-        except Exception:
+            from utils.worksite_resolve import resolve_worksite_for_row
+
+            decision = resolve_worksite_for_row(
+                conn, cleaned, create=False, schema=schema, run_id=run_id
+            )
+        except Exception as exc:
+            print(f"[enrich] worksite lookup failed for {cleaned.get('job_id')}: {exc}")
             return
-        wid = fetch_worksite_account_id_for_location(conn, city, state, schema=schema)
-        if not wid:
-            tok = _rest_token_from_env()
-            if tok:
-                iu, at = tok
-                jid_log = (cleaned.get("job_id") or "").strip() or None
-                wid = fetch_or_create_worksite_account_id(
-                    conn,
-                    city,
-                    state,
-                    instance_url=iu,
-                    access_token=at,
-                    address_line=(cleaned.get("address_line") or "").strip() or None,
-                    schema=schema,
-                    run_id=run_id,
-                    job_id_for_log=jid_log,
-                    skip_location_lookup=True,
-                )
-        if wid:
-            cleaned["sf_worksite_account_id"] = wid
+        if decision and decision.worksite_id:
+            cleaned["sf_worksite_account_id"] = decision.worksite_id

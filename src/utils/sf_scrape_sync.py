@@ -180,9 +180,8 @@ def _sync_worksite_account_shipping_for_job_formula(
     ``Job_Worksite_1_Address__c``-style formulas do not repeat city/state.
     """
     wid = (
-        (job_row.get("sf_worksite_account_id") or "").strip()
+        str(desired.get("Job_Worksite_Location_1__c") or "").strip()
         or str(current.get("Job_Worksite_Location_1__c") or "").strip()
-        or str(desired.get("Job_Worksite_Location_1__c") or "").strip()
     )
     city = str(desired.get("Job_City__c") or current.get("Job_City__c") or "").strip()
     state = str(desired.get("Job_State__c") or current.get("Job_State__c") or "").strip()
@@ -212,9 +211,11 @@ def _sync_worksite_account_shipping_for_job_formula(
         out["error"] = "account_get_not_dict"
         return out
     patch_acc: dict[str, str] = {}
-    if city and _normalize_sf_compare_value(acc.get("ShippingCity")) != _normalize_sf_compare_value(city):
+    # Fill blanks only. A worksite can serve a job Kimedics files under a neighbouring city
+    # (Lansing / Okemos), so its own city is never overwritten from the job.
+    if city and not _normalize_sf_compare_value(acc.get("ShippingCity")):
         patch_acc["ShippingCity"] = city
-    if state and _normalize_sf_compare_value(acc.get("ShippingState")) != _normalize_sf_compare_value(state):
+    if state and not _normalize_sf_compare_value(acc.get("ShippingState")):
         patch_acc["ShippingState"] = state
 
     st_raw = acc.get("ShippingStreet")
@@ -385,6 +386,38 @@ def sync_missing_scrape_fields_to_salesforce(
         tuple(sorted(frozenset(desired.keys()) | frozenset(known_audit))),
     )
     current = _get_job_fields(instance_url, access_token, sf_job_id, field_names)
+    from utils.worksite_match import client_codes_conflict
+
+    sf_ext = str(current.get("External_Job_ID__c") or "").strip()
+    if (
+        client_codes_conflict(job_row.get("practice_value"), current.get("Job_Client_Job_Id__c"))
+        and sf_ext
+        and sf_ext != _truncate_external_job_id(jid_log)
+    ):
+        out["ok"] = True
+        out["reason"] = "job_belongs_to_another_office"
+        _maybe_log(
+            conn,
+            jid_log,
+            "sf_scrape_fields_skip",
+            schema,
+            {
+                "reason": out["reason"],
+                "detail": "The linked Job__c now carries a different office number; nothing was written.",
+                "sf_job_id": sf_job_id,
+                "salesforce_client_job_id": current.get("Job_Client_Job_Id__c"),
+            },
+            run_id=run_id,
+        )
+        return out
+
+    # The worksite prints on confirmation letters: decide it against the live record, by address.
+    from utils.worksite_resolve import apply_worksite_decision
+
+    worksite_change = apply_worksite_decision(
+        conn, job_row, desired, current, sf_job_id=sf_job_id, schema=schema, run_id=run_id,
+        dry_run=dry_run,
+    )
     merge_job_role_defaults_for_empty_sf_fields(desired, current)
     coerce_picklists_to_valid(describe, desired)
     # Job__c.Name is a formula — do not PATCH. Worksite Account Shipping* drives part of that formula.
@@ -691,6 +724,8 @@ def sync_missing_scrape_fields_to_salesforce(
     out["ok"] = True
     out["patched"] = True
     out["fields"] = sorted(body.keys())
+    if worksite_change and "Job_Worksite_Location_1__c" in body:
+        _maybe_log(conn, jid_log, "worksite_corrected", schema, worksite_change, run_id=run_id)
     compared = known_audit
     prev_full, next_full = _scrape_sync_prev_next_full(compared, desired, current, body)
     _maybe_log(

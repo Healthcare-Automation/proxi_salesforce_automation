@@ -847,7 +847,7 @@ def daily_summary_job():
     image=_light_image,
     schedule=modal.Period(minutes=30),
     secrets=[modal.Secret.from_name("salesforce-automation"), _GMAIL_SECRET],
-    timeout=120,
+    timeout=300,
 )
 def pipeline_watchdog_job():
     sys.path.insert(0, "/root")
@@ -858,7 +858,17 @@ def pipeline_watchdog_job():
         if conn is None:
             print("watchdog: no DB connection — cannot check pipeline health")
             return False
-        return run_watchdog(conn)
+        alerted = run_watchdog(conn)
+        # Worksite address check + its own email. Shares this slot (Modal caps schedules)
+        # and must never break the watchdog.
+        try:
+            from utils.worksite_check import run_worksite_check
+
+            run_worksite_check(conn)
+        except Exception as e_ws:
+            conn.rollback()
+            print(f"worksite check failed: {type(e_ws).__name__}: {e_ws}")
+        return alerted
 
 
 @app.function(

@@ -278,7 +278,6 @@ def _try_create_sf_job_after_no_match(
         get_job_current,
         log_job_event,
         update_sf_ids_for_job,
-        fetch_worksite_account_id_for_location,
     )
     from utils.sf_job_payload import _truncate_external_job_id, prepare_payload_for_write
     from utils.sf_job_rest_minimal import (
@@ -289,7 +288,8 @@ def _try_create_sf_job_after_no_match(
         update_job_record,
     )
     from utils.salesforce import query_jobs_by_external_id_exact, query_jobs_by_worksite_id_exact
-    from utils.sf_worksite_create import fetch_or_create_worksite_account_id
+    from utils.worksite_match import client_codes_conflict
+    from utils.worksite_resolve import resolve_worksite_for_row
 
     jid = (job_id or "").strip()
     if not jid or conn is None:
@@ -361,24 +361,16 @@ def _try_create_sf_job_after_no_match(
     city = (latest.get("city") or "").strip()
     state = (latest.get("state") or "").strip()
     w = (latest.get("sf_worksite_account_id") or "").strip()
-    if not w and city and state:
-        w = fetch_worksite_account_id_for_location(conn, city, state, schema=schema) or ""
-    if not w and city and state:
-        w = (
-            fetch_or_create_worksite_account_id(
-                conn,
-                city,
-                state,
-                instance_url=instance_url,
-                access_token=access_token,
-                address_line=(latest.get("address_line") or "").strip() or None,
-                schema=schema,
-                run_id=run_id,
-                job_id_for_log=jid,
-            )
-            or ""
-        )
+    decision = None
     if not w:
+        try:
+            decision = resolve_worksite_for_row(conn, latest, schema=schema, run_id=run_id)
+        except Exception as exc:
+            print(f"[resolve] worksite lookup failed for {jid}: {exc}")
+        w = (decision.worksite_id if decision else None) or ""
+    # Unclear address: still create the job, with a blank worksite that the worksite check
+    # flags. A wrong worksite puts a wrong address on the confirmation letter.
+    if not w and not (decision and decision.needs_review):
         log_job_event(
             conn,
             job_id=jid,
@@ -480,6 +472,12 @@ def _try_create_sf_job_after_no_match(
         )
     except Exception:
         worksite_hits = []
+    # Never take over another office's job just because it sits at this worksite.
+    worksite_hits = [
+        r
+        for r in worksite_hits
+        if not client_codes_conflict(practice_raw_guard, r.get("Job_Client_Job_Id__c"))
+    ]
     if worksite_hits:
         # Prefer a candidate WITHOUT a conflicting External_Job_ID__c (so we
         # don't stomp another Kimedics ↔ SF link). Otherwise fall back to the
@@ -608,21 +606,10 @@ def _try_create_sf_job_after_no_match(
                 )
                 latest["sf_worksite_account_id"] = ""
                 if _env_truthy("PROXI_SF_CREATE_WORKSITES"):
-                    w = (
-                        fetch_or_create_worksite_account_id(
-                            conn,
-                            city,
-                            state,
-                            instance_url=instance_url,
-                            access_token=access_token,
-                            address_line=(latest.get("address_line") or "").strip() or None,
-                            schema=schema,
-                            run_id=run_id,
-                            job_id_for_log=jid,
-                            skip_location_lookup=True,
-                        )
-                        or ""
+                    again = resolve_worksite_for_row(
+                        conn, latest, schema=schema, run_id=run_id, refresh=True
                     )
+                    w = again.worksite_id or ""
                 else:
                     w = ""
                 if not w:
@@ -974,6 +961,12 @@ def resolve_sf_ids_for_job_ids(
                 ai_result = ai_match_practice(practice_raw, sf_jobs)
             except Exception as ai_exc:
                 print(f"[resolve] AI match error for job {jid}: {ai_exc}")
+
+        if ai_result is not None:
+            from utils.worksite_match import client_codes_conflict
+
+            if client_codes_conflict(practice_raw, ai_result.matched_sf_value):
+                ai_result = None  # different office number: not the same practice
 
         if ai_result is not None:
             wid = (

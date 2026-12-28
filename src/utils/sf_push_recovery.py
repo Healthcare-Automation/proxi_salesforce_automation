@@ -422,6 +422,8 @@ def recover_job_push(
 
     # Try: push with fresh/attempt body minus anything we know is still bad.
     body = _merge_body_for_retry(attempt, desired_fresh, offending, can_retry_with_fresh)
+    # A retry must never replay an old worksite; the next sync decides it by address.
+    body.pop("Job_Worksite_Location_1__c", None)
 
     # Prepare & coerce against describe if we have it.
     if describe and body:
