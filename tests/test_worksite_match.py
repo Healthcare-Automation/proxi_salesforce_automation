@@ -152,10 +152,27 @@ def test_alert_never_tells_staff_to_edit_worksites():
         assert "Reply to this email" in text and "on the worksite" not in text and "Pick the" not in text
 
 
-def test_alert_email_wording():
-    x = {"job_name": "JN-1", "sf_job_id": "J", "status": "Closed", "practice_value": "4316 - Cincinnati",
-         "from_name": "A", "from_street": "1 A St", "to_name": "B", "to_street": "2 B St", "shift_dates": []}
-    base = {"instance_url": "https://x", "checked": 380, "bookings": [], "review": [], "overrides": []}
-    assert build_worksite_alert({**base, "corrected": [x]})[0].startswith("No action needed: 1 Aspen worksite address ")
-    subject, html, text = build_worksite_alert({**base, "corrected": [{**x, "shift_dates": ["2026-12-31"]}]})
-    assert subject.startswith("Action needed: 1 ") and "Thu, Dec 31" in text and "send a new one" in html
+FIXED = {"job_name": "JN-1", "sf_job_id": "J", "status": "Closed", "practice_value": "4316 - Cincinnati",
+         "from_name": "A", "from_street": "1 A St", "to_name": "B", "to_street": "2 B St"}
+
+
+@pytest.mark.parametrize("fixed_shifts,emails", [([], 0), (["2026-12-31"], 1)])
+def test_only_corrections_with_upcoming_shifts_are_emailed(monkeypatch, fixed_shifts, emails):
+    from unittest.mock import MagicMock
+    from utils import worksite_check as wc
+
+    sent, logged = [], []
+    monkeypatch.setattr(wc, "collect", lambda *a, **k: {
+        "instance_url": "https://x", "checked": 380, "failed": [], "bookings": [], "review": [], "overrides": [],
+        "corrected": [{**FIXED, "key": "quiet", "shift_dates": []},
+                      {**FIXED, "key": "k", "shift_dates": fixed_shifts}]})
+    monkeypatch.setattr(wc, "sent_keys", lambda *a: set())
+    monkeypatch.setattr("utils.pipeline_watchdog.record_heartbeat", lambda *a: None)
+    monkeypatch.setattr("utils.supabase_db.log_job_event", lambda conn, **k: logged.append(k["payload"]))
+    monkeypatch.setattr("utils.worksite_alert_email.send_worksite_alert", lambda d: sent.append(d) or True)
+    wc.run_worksite_check(MagicMock(), force_send=True)
+    assert len(sent) == emails
+    assert logged[0]["audience"] == "none" and "quiet" in logged[0]["keys"]
+    if emails:
+        subject, _, text = build_worksite_alert(sent[0])
+        assert subject.startswith("Action needed: 1 ") and "Thu, Dec 31" in text and text.count("JN-1") == 1

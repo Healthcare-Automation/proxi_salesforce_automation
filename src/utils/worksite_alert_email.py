@@ -14,7 +14,7 @@ CLIENT_RECIPIENTS = ["cara.griffin@proxidocs.com"]
 WORKSITE_ALERT_RECIPIENTS = ALERT_RECIPIENTS + (CLIENT_RECIPIENTS if SEND_TO_CLIENT else [])
 WORKSITE_ALERT_AUDIENCE = "client" if SEND_TO_CLIENT else "internal"
 
-_RED, _AMBER, _GREEN = "#b42318", "#b54708", "#067647"
+_RED, _AMBER = "#b42318", "#b54708"
 
 
 def _dates(ds: Sequence[str]) -> str:
@@ -53,13 +53,10 @@ def build_worksite_alert(d: dict[str, Any]) -> tuple[str, str, str]:
     """(subject, html, text)"""
     iu = d["instance_url"]
     check = len(d["bookings"]) + len(d["review"]) + len(d["overrides"])
-    fixed = d["corrected"]
-    resend = [x for x in fixed if x["shift_dates"]]
+    # Only corrections that may have left a wrong letter behind; the rest need nobody.
+    resend = [x for x in d["corrected"] if x["shift_dates"]]
     todo = check + len(resend)
-    if todo:
-        subject = f"Action needed: {_n(todo, 'Aspen worksite address', 'Aspen worksite addresses')} to check"
-    else:
-        subject = f"No action needed: {_n(len(fixed), 'Aspen worksite address', 'Aspen worksite addresses')} corrected"
+    subject = f"Action needed: {_n(todo, 'Aspen worksite address', 'Aspen worksite addresses')} to check"
 
     sections: list[tuple[str, str, list[tuple[str, str]]]] = []
     if d["bookings"]:
@@ -109,23 +106,7 @@ def build_worksite_alert(d: dict[str, Any]) -> tuple[str, str, str]:
             "Please check the address",
             "These were too unclear to change automatically. Nothing was changed.", cards,
         ))
-    quiet = [x for x in fixed if not x["shift_dates"]]
-    if quiet:
-        sections.append((
-            "Corrected automatically",
-            "Nothing to do. These jobs have no upcoming shifts.",
-            [_card(x, iu, _GREEN, [
-                ("Was", _place(x["from_name"], x["from_street"])),
-                ("Now", _place(x["to_name"], x["to_street"])),
-            ], "Matches the address in Kimedics.") for x in quiet],
-        ))
-
-    parts = []
-    if todo:
-        parts.append(f"{_n(todo, 'item needs', 'items need')} a quick check.")
-    if quiet:
-        parts.append(f"{_n(len(quiet), 'job was', 'jobs were')} corrected and {'needs' if len(quiet) == 1 else 'need'} nothing from you.")
-    intro = " ".join(parts)
+    intro = f"{_n(todo, 'item needs', 'items need')} a quick check."
     foot = f"{d['checked']} Aspen offices checked against Kimedics."
     if d.get("still_open"):
         foot += f" {_n(d['still_open'], 'item', 'items')} from earlier emails still open."
@@ -141,7 +122,7 @@ def build_worksite_alert(d: dict[str, Any]) -> tuple[str, str, str]:
         '<body style="margin:0;background:#f2f4f7;font-family:-apple-system,BlinkMacSystemFont,\'Segoe UI\',Arial,sans-serif">'
         '<div style="max-width:620px;margin:0 auto;background:#ffffff;padding:24px 20px">'
         '<div style="font-size:13px;color:#475467">Aspen worksite address check</div>'
-        f'<h1 style="font-size:22px;line-height:1.3;color:#101828;margin:4px 0 6px">{escape(subject.split(": ", 1)[1].capitalize() if not todo else subject)}</h1>'
+        f'<h1 style="font-size:22px;line-height:1.3;color:#101828;margin:4px 0 6px">{escape(subject)}</h1>'
         f'<div style="font-size:15px;color:#344054">{escape(intro)}</div>{body}'
         f'<div style="font-size:12px;color:#667085;border-top:1px solid #e4e7ec;margin-top:22px;padding-top:12px">{escape(foot)}</div>'
         '</div></body></html>'

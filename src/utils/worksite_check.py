@@ -64,7 +64,7 @@ def sent_keys(conn, audience: str) -> set[str]:
     with conn.cursor() as cur:
         cur.execute(
             "SELECT payload->'keys' FROM job_event_log WHERE job_id = %s "
-            "AND event_type = 'worksite_alert_sent' AND payload->>'audience' = %s",
+            "AND event_type = 'worksite_alert_sent' AND payload->>'audience' IN (%s, 'none')",
             (_EVENT_JOB_ID, audience),
         )
         return {k for (keys,) in cur.fetchall() for k in (keys or [])}
@@ -201,6 +201,16 @@ def run_worksite_check(conn, *, apply: bool = True, force_send: bool = False) ->
     seen = sent_keys(conn, WORKSITE_ALERT_AUDIENCE)
     groups = ("bookings", "review", "overrides", "corrected")
     new = {g: [x for x in res[g] if x["key"] not in seen] for g in groups}
+    # A correction with no upcoming shifts needs nothing from anyone: never emailed. Mark it
+    # handled now, so a shift booked later does not make it look like an old letter went out.
+    quiet = [x["key"] for x in new["corrected"] if not x["shift_dates"]]
+    new["corrected"] = [x for x in new["corrected"] if x["shift_dates"]]
+    if quiet and apply:
+        log_job_event(
+            conn, job_id=_EVENT_JOB_ID, event_type="worksite_alert_sent",
+            payload={"audience": "none", "keys": quiet},
+        )
+        conn.commit()
     keys = [x["key"] for g in groups for x in new[g]]
     out = {"checked": res["checked"], "failed": res["failed"], "new": len(keys), "sent": False,
            **{g: len(res[g]) for g in groups}}
